@@ -1,77 +1,70 @@
-#!/bin/bash
-# Define que o script será executado pelo interpretador Bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# ==============================
-# CONFIGURAÇÕES
-# ==============================
-SITE_URL="http://192.168.15.10"  
-# Endereço do site/servidor que será monitorado
+ENV_FILE="${MONITOR_ENV_FILE:-/etc/monitoramento.env}"
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "Configuração não encontrada: $ENV_FILE" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+source "$ENV_FILE"
 
-WEBHOOK_URL="https://discord.com/api/webhooks/14@@@@@@@@@@@915344/looPMmd9kLnZ0ss@@@@@@@@@@@@@@@@@Zp2MBBeXazPH@@@@@2@@@@@@@@@VxmSs"
-# URL do webhook do Discord que receberá alertas
+: "${SITE_URL:?Defina SITE_URL}"
+: "${SERVICE_NAME:?Defina SERVICE_NAME}"
+LOG_FILE="${LOG_FILE:-/var/log/monitoramento.log}"
+CONNECT_TIMEOUT="${CONNECT_TIMEOUT:-5}"
+MAX_TIME="${MAX_TIME:-10}"
+MAX_RESPONSE_TIME="${MAX_RESPONSE_TIME:-3}"
 
-LOG_FILE="/var/log/monitoramento.log"
-# Caminho do arquivo de log local onde o script vai registrar eventos
+if [[ ! "$SERVICE_NAME" =~ ^[a-zA-Z0-9@_.-]+$ ]]; then
+  echo "SERVICE_NAME inválido" >&2
+  exit 1
+fi
 
-DATA=$(date '+%Y-%m-%d %H:%M:%S')
-# Variável que armazena a data/hora atual para incluir nos logs
-
-# ==============================
-# FUNÇÃO ÚNICA PARA LOG + DISCORD
-# ==============================
-log_discord() {
-    local log_msg="$1"       # Mensagem que será registrada no arquivo de log
-    local discord_msg="$2"   # Mensagem que será enviada para o Discord
-
-    echo "$DATA - $log_msg" >> "$LOG_FILE"
-    # Adiciona a mensagem no arquivo de log junto com a data/hora
-
-    curl -s -H "Content-Type: application/json" \
-         -X POST \
-         -d "{\"content\": \"$discord_msg\"}" \
-         "$WEBHOOK_URL" >/dev/null
-    # Envia a mensagem para o webhook do Discord
-    # -s: modo silencioso (não mostra saída)
-    # >/dev/null: ignora saída do curl
+log() {
+  printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
 }
 
-# ==============================
-# VERIFICAÇÃO DO SITE
-# ==============================
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$SITE_URL")
-# Faz uma requisição HTTP ao site
-# -s: silencioso
-# -o /dev/null: descarta o conteúdo da resposta
-# -w "%{http_code}": captura apenas o código HTTP retornado (200, 404, etc.)
+notify() {
+  [[ -n "${WEBHOOK_URL:-}" ]] || return 0
+  local payload
+  payload=$(printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps({"content": sys.stdin.read()}))')
+  curl --fail --silent --show-error --connect-timeout 5 --max-time 10 \
+    -H "Content-Type: application/json" -d "$payload" "$WEBHOOK_URL" >/dev/null \
+    || log "Falha ao enviar alerta"
+}
 
-if [ "$HTTP_CODE" -ne 200 ]; then
-    # Se o código HTTP não for 200 (ou seja, site indisponível)
+check() {
+  local result code elapsed
+  if ! result=$(curl --silent --show-error --output /dev/null \
+      --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+      --write-out '%{http_code} %{time_total}' "$SITE_URL"); then
+    return 1
+  fi
+  read -r code elapsed <<< "$result"
+  [[ "$code" == "200" ]] || return 1
+  awk -v elapsed="$elapsed" -v limit="$MAX_RESPONSE_TIME" \
+    'BEGIN { exit !(elapsed <= limit) }'
+}
 
-    log_discord "🚨 Site OFFLINE! Código HTTP: $HTTP_CODE" \
-                "🚨 **ALERTA CRÍTICO!**\n🛑 O servidor **$SITE_URL** não está respondendo!\n📅 **Data/Hora:** $DATA\n📡 **Código HTTP:** \`$HTTP_CODE\`\n⚡ Tentando recuperação automática..."
-    # Registra no log e envia mensagem de alerta ao Discord
+if check; then
+  log "Healthcheck OK: $SITE_URL"
+  exit 0
+fi
 
-    sudo systemctl start nginx
-    # Tenta iniciar/reiniciar o serviço Nginx
-
-    sleep 3
-    # Aguarda 3 segundos para o serviço iniciar
-
-    STATUS=$(systemctl is-active nginx)
-    # Verifica o status atual do Nginx
-    # Retorna "active" se estiver rodando, outro valor se não
-
-    if [ "$STATUS" == "active" ]; then
-        log_discord "✅ Nginx reiniciado com sucesso." \
-                    "✅ **Recuperação bem-sucedida!**\n💻 O serviço **Nginx** foi reiniciado e o site deve estar **ONLINE** novamente.\n📅 **Data/Hora:** $DATA\n🚀 Status atual: \`$STATUS\`"
-        # Se voltou a funcionar, envia alerta positivo
-    else
-        log_discord "❌ Falha ao reiniciar o Nginx." \
-                    "❌ **Falha grave!**\n⚠️ O script tentou reiniciar o **Nginx**, mas não obteve sucesso.\n📅 **Data/Hora:** $DATA\n💡 **Ação necessária:** Intervenção manual imediata."
-        # Se não voltou, envia alerta de falha
-    fi
-
+log "Healthcheck falhou: $SITE_URL"
+notify "🚨 $SITE_URL indisponível ou lento. Reiniciando $SERVICE_NAME."
+if ! systemctl restart "$SERVICE_NAME"; then
+  log "Falha ao reiniciar $SERVICE_NAME"
+  notify "❌ Falha ao reiniciar $SERVICE_NAME em $SITE_URL."
+  exit 1
+fi
+sleep 5
+if check; then
+  log "Serviço recuperado: $SERVICE_NAME"
+  notify "✅ $SERVICE_NAME recuperado em $SITE_URL."
 else
-    echo "$DATA - 🟢 Site online. Código HTTP: $HTTP_CODE" >> "$LOG_FILE"
-    # Se o site está online (HTTP 200), registra apenas no log
+  log "Healthcheck ainda falha após reinício: $SITE_URL"
+  notify "❌ $SITE_URL continua indisponível após reinício de $SERVICE_NAME."
+  exit 1
 fi
